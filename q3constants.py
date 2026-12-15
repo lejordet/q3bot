@@ -118,9 +118,10 @@ def parse_config():
     cfg = dict()
     with open("secrets.ini", "rt") as f:
         for line in f.readlines():
-            if line[0] == ";":
+            line = line.strip()
+            if not line or line.startswith(";"):
                 continue
-            k, v = line.strip().split("=")
+            k, v = line.split("=", 1)
             cfg[k] = v
     return cfg
 

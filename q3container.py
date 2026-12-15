@@ -1,6 +1,7 @@
 from io import BytesIO
 import json
 import logging
+import time
 
 import docker
 import paho.mqtt.client as mqtt
@@ -29,6 +30,8 @@ logger = logging.getLogger(__name__)
 MQTTSERVER = CONFIG.get("mqtt", "q3mosquitto")
 DCK = docker.from_env()
 SHUTDOWN = False
+SERVER_STATE = "unknown"
+SERVER_STATE_TOPIC = "q3server/state"
 
 
 def log_handler(all_lines=False):
@@ -188,18 +191,75 @@ def on_connect(client, userdata, flags, rc, props):
     client.subscribe("q3bot/#")
 
 
+def publish_server_state(client, state):
+    global SERVER_STATE
+    SERVER_STATE = state
+    client.publish(SERVER_STATE_TOPIC, state, qos=1, retain=True)
+
+
+def start_server(client):
+    publish_server_state(client, "starting")
+    try:
+        q3 = DCK.containers.get("q3server")
+        q3.reload()
+        if q3.status != "running":
+            q3.start()
+            q3.reload()
+        if q3.status != "running":
+            raise RuntimeError(f"q3server did not start (state: {q3.status})")
+        publish_server_state(client, "running")
+    except docker.errors.NotFound:
+        logger.exception("q3server container is missing")
+        publish_server_state(client, "error")
+    except Exception:
+        logger.exception("Could not start q3server")
+        publish_server_state(client, "error")
+
+
+def stop_server(client):
+    publish_server_state(client, "stopping")
+    try:
+        q3 = DCK.containers.get("q3server")
+        q3.reload()
+        if q3.status == "running":
+            q3.stop(timeout=10)
+            q3.reload()
+        if q3.status != "running":
+            publish_server_state(client, "stopped")
+        else:
+            raise RuntimeError("q3server is still running after stop request")
+    except docker.errors.NotFound:
+        logger.exception("q3server container is missing")
+        publish_server_state(client, "error")
+    except Exception:
+        logger.exception("Could not stop q3server")
+        publish_server_state(client, "error")
+
+
+def publish_current_server_state(client):
+    try:
+        q3 = DCK.containers.get("q3server")
+        q3.reload()
+        publish_server_state(client, "running" if q3.status == "running" else "stopped")
+    except docker.errors.NotFound:
+        logger.error("q3server container is missing; create it with Docker Compose")
+        publish_server_state(client, "error")
+    except Exception:
+        logger.exception("Could not inspect q3server")
+        publish_server_state(client, "error")
+
+
 def on_message(client, userdata, msg):
     global SHUTDOWN
-    tokens = msg.topic.split("/")
-    if tokens[0] != "q3bot":
-        logger.info("q3bot", msg.topic + " " + str(msg.payload))
-        return
-
-    if tokens[1] == "shutdown":
+    if msg.topic == "q3bot/shutdown":
         logger.info("Got shutdown signal")
         SHUTDOWN = True
+    elif msg.topic == "q3bot/server/start":
+        start_server(client)
+    elif msg.topic == "q3bot/server/stop":
+        stop_server(client)
     else:
-        logger.info("q3bot", msg.topic + " " + str(msg.payload))
+        logger.info("%s %s", msg.topic, msg.payload)
 
 
 def on_log(client, userdata, level, buff):
@@ -211,35 +271,61 @@ def main():
     src.on_connect = on_connect
     src.on_message = on_message
     src.enable_logger(logger)
+    src.will_set("q3server/status", "offline", retain=True)
     src.connect(MQTTSERVER)
 
     src.loop_start()
     src.publish("q3server/status", "hello", retain=True)
-    src.will_set("q3server/status", "offline", retain=True)
+    publish_current_server_state(src)
 
     rhost = CONFIG.get("redishost", "q3redis")
     rport = int(CONFIG.get("redisport", "6379"))
     rdb = int(CONFIG.get("redisdb", "0"))
     r = redis.Redis(host=rhost, port=rport, db=rdb)
 
-    for line in handle_log():
-        obj = parse_line(line)
-        if obj is None:
-            continue
-        logger.info(f"Publishing {obj}")
-        path = f"q3server/log/{obj['action']}"
-        if "clientid" in obj:
-            path += f"/{obj['clientid']}"
-        if "content" in obj:
-            res = src.publish(path, obj["content"], qos=2)
-            res.wait_for_publish()
+    while not SHUTDOWN:
+        try:
+            q3 = DCK.containers.get("q3server")
+            q3.reload()
+            actual_state = "running" if q3.status == "running" else "stopped"
+            if SERVER_STATE == "starting" and actual_state == "running":
+                publish_server_state(src, "running")
+            elif SERVER_STATE == "stopping" and actual_state == "stopped":
+                publish_server_state(src, "stopped")
+            elif SERVER_STATE not in ("starting", "stopping") and SERVER_STATE != actual_state:
+                publish_server_state(src, actual_state)
 
-            robj = redis_line(obj)
-            r.rpush("q3log", robj)
-        else:
-            logger.error(f"No content in {obj}")
-        if SHUTDOWN:
-            break
+            if actual_state != "running":
+                time.sleep(1)
+                continue
+
+            for line in handle_log():
+                obj = parse_line(line)
+                if obj is None:
+                    continue
+                logger.info(f"Publishing {obj}")
+                path = f"q3server/log/{obj['action']}"
+                if "clientid" in obj:
+                    path += f"/{obj['clientid']}"
+                if "content" in obj:
+                    res = src.publish(path, obj["content"], qos=2)
+                    res.wait_for_publish()
+
+                    robj = redis_line(obj)
+                    r.rpush("q3log", robj)
+                else:
+                    logger.error(f"No content in {obj}")
+                if SHUTDOWN:
+                    break
+            if not SHUTDOWN:
+                time.sleep(1)
+        except docker.errors.NotFound:
+            if SERVER_STATE != "error":
+                publish_server_state(src, "error")
+            time.sleep(5)
+        except Exception:
+            logger.exception("Error following q3server logs")
+            time.sleep(5)
 
     src.loop_stop()
 
