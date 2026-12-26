@@ -1,10 +1,11 @@
-from asyncio import sleep
+from asyncio import Lock, sleep
 from collections import deque
 from datetime import datetime, timedelta
 import json
 import logging
 from pathlib import Path
 import random
+from time import monotonic
 
 from bspp import bspp
 from dateutil.parser import parse
@@ -134,7 +135,15 @@ class Q3Client(commands.Bot):
             self.map_rotations["custom"] = load_custom_maps(self.cfg["extra_maps_dir"])
 
         self.current_rotation = "default"
-        self.newgame_last_used = datetime.now()
+        self.newgame_last_used = None
+        self.idle_shutdown_minutes = int(self.cfg.get("idle_shutdown_minutes", "10"))
+        if self.idle_shutdown_minutes < 1:
+            raise ValueError("idle_shutdown_minutes must be a positive integer")
+        self.idle_shutdown_deadline = None
+        self.server_player_count = 0
+        self.server_state = "unknown"
+        self.rcon_lock = Lock()
+        self.newgame_lock = Lock()
 
         self.mqtt = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, "q3client")
         self.mqtt.on_connect = self.on_mqtt_connect
@@ -143,14 +152,7 @@ class Q3Client(commands.Bot):
 
         self.mqtt.connect(self.cfg.get("mqtt", "q3mosquitto"))  # default to container name
 
-        self.rcon = XRcon(
-            self.cfg.get("rconip", "q3server"),
-            27960,
-            self.cfg["rconpass"],
-            secure_rcon=0,
-            timeout=1,
-        )
-        self.rcon.connect()
+        self.rcon = None
 
         self.game = discord.Game("Quake3E")
         self.game_status_change = False  # if true, we update the presence
@@ -180,34 +182,86 @@ class Q3Client(commands.Bot):
         logger.info(self.user.name)
         logger.info(self.user.id)
         logger.info("------")
+        if self.server_state != "running":
+            self.game = discord.Game("Quake3E offline")
         await self.change_presence(status=discord.Status.online, activity=self.game)
-        await self.set_map_rotation("default", quiet=True)
+
+    def update_idle_shutdown(self, force_reset=False):
+        if self.server_state != "running" or self.clients:
+            self.idle_shutdown_deadline = None
+        elif force_reset or self.idle_shutdown_deadline is None:
+            self.idle_shutdown_deadline = monotonic() + self.idle_shutdown_minutes * 60
+
+    def handle_server_state(self, state):
+        self.server_state = state
+
+        if state == "starting":
+            self.idle_shutdown_deadline = None
+            self.game = discord.Game("Quake3E starting")
+            self.game_status_change = True
+        elif state == "running":
+            self.game = discord.Game("Quake3E")
+            self.game_status_change = True
+            self.update_idle_shutdown()
+        elif state == "stopping":
+            self.idle_shutdown_deadline = None
+            self.game = discord.Game("Quake3E shutting down")
+            self.game_status_change = True
+        elif state in ("stopped", "error"):
+            self.idle_shutdown_deadline = None
+            self.rcon = None
+            self.clients.clear()
+            self.current_game.clear()
+            self.server_player_count = 0
+            self.game = discord.Game("Quake3E offline")
+            self.game_status_change = True
 
     async def ensure_status(self, force=False):
-        if "mapname" not in self.current_game or force:
-            status_, players = self.rcon.getstatus()
-            logger.info(status_)
-            status = {k.decode("utf-8"): v.decode("utf-8") for k, v in status_.items()}
-            self.current_game.update(status)
-            logger.info(f"rcon> fetched mapname {status['mapname']}")
-            self.game = discord.Game(f"Quake3E on {status['mapname']}")
-            self.game_status_change = True
-            if len(players) < len(self.clients):  # we probably have too many bots!
-                # try to match names
-                names = [p.name.decode("utf-8") for p in players]
+        if self.server_state != "running":
+            return False
 
-                logger.info(
-                    f"Mismatch in player count, we had {len(self.clients)} "
-                    + f"online, but server reports {len(players)}"
-                )
+        async with self.rcon_lock:
+            if self.rcon is None or "mapname" not in self.current_game or force:
+                try:
+                    if self.rcon is None:
+                        self.rcon = XRcon(
+                            self.cfg.get("rconip", "q3server"),
+                            27960,
+                            self.cfg["rconpass"],
+                            secure_rcon=0,
+                            timeout=1,
+                        )
+                        self.rcon.connect()
+                    status_, players = self.rcon.getstatus()
+                except Exception:
+                    logger.exception("Could not query q3server over RCON")
+                    self.rcon = None
+                    return False
 
-                deleteix = list()
-                for ix, cl in self.clients.items():
-                    if cl.get("n", "<<<<<deleteme>>>>") not in names:
-                        logger.info(f" > {cl['n']} as disappeared at some point")
-                        deleteix.append(ix)
-                for ix in deleteix:
-                    del self.clients[ix]
+                logger.info(status_)
+                status = {k.decode("utf-8"): v.decode("utf-8") for k, v in status_.items()}
+                self.current_game.update(status)
+                self.server_player_count = len(players)
+                logger.info(f"rcon> fetched mapname {status['mapname']}")
+                self.game = discord.Game(f"Quake3E on {status['mapname']}")
+                self.game_status_change = True
+                if len(players) < len(self.clients):  # we probably have too many bots!
+                    names = [p.name.decode("utf-8") for p in players]
+
+                    logger.info(
+                        f"Mismatch in player count, we had {len(self.clients)} "
+                        + f"online, but server reports {len(players)}"
+                    )
+
+                    deleteix = list()
+                    for ix, cl in self.clients.items():
+                        if cl.get("n", "<<<<<deleteme>>>>") not in names:
+                            logger.info(f" > {cl['n']} as disappeared at some point")
+                            deleteix.append(ix)
+                    for ix in deleteix:
+                        del self.clients[ix]
+                    self.update_idle_shutdown()
+
         if self.game_status_change:
             await self.change_presence(status=discord.Status.online, activity=self.game)
             self.game_status_change = False
@@ -216,6 +270,97 @@ class Q3Client(commands.Bot):
             clicount = len(self.clients)
             await self.handle_autobots(clicount, self.autobots_change)
             self.autobots_change = None
+
+        return True
+
+    async def ensure_server_ready(self):
+        requested_start = self.server_state != "running"
+        if requested_start:
+            deadline = monotonic() + 60
+            start_seen = False
+            try:
+                result = self.mqtt.publish("q3bot/server/start", qos=1)
+            except Exception:
+                logger.exception("Could not request q3server startup")
+                return False
+            if result.rc != mqtt.MQTT_ERR_SUCCESS:
+                logger.error("Could not publish q3server start request: %s", result.rc)
+                return False
+
+            while monotonic() < deadline and self.server_state != "running":
+                if self.server_state == "starting":
+                    start_seen = True
+                elif start_seen and self.server_state == "error":
+                    return False
+                await sleep(0.2)
+
+            if self.server_state != "running":
+                return False
+
+        deadline = monotonic() + 60
+        while monotonic() < deadline:
+            if self.server_state != "running":
+                return False
+            if await self.ensure_status(True):
+                self.update_idle_shutdown(force_reset=True)
+                return True
+            await sleep(1)
+
+        if requested_start and self.server_state == "running":
+            self.idle_shutdown_deadline = None
+            try:
+                result = self.mqtt.publish("q3bot/server/stop", qos=1)
+                if result.rc != mqtt.MQTT_ERR_SUCCESS:
+                    logger.error("Could not publish q3server stop request: %s", result.rc)
+                    self.idle_shutdown_deadline = monotonic() + 60
+            except Exception:
+                logger.exception("Could not request q3server shutdown after RCON startup failure")
+                self.idle_shutdown_deadline = monotonic() + 60
+
+        return False
+
+    async def require_server(self, ctx):
+        if self.server_state != "running":
+            await ctx.channel.send("Q3 server is offline; use !newgame to start it.")
+            return False
+        if not await self.ensure_status(True):
+            await ctx.channel.send("Q3 server is not responding to RCON yet.")
+            return False
+        return True
+
+    async def check_idle_shutdown(self):
+        self.update_idle_shutdown()
+        if self.idle_shutdown_deadline is None or monotonic() < self.idle_shutdown_deadline:
+            return
+
+        if not await self.ensure_status(True):
+            self.idle_shutdown_deadline = monotonic() + 60
+            return
+        if self.server_state != "running":
+            self.idle_shutdown_deadline = None
+            return
+        if self.clients or self.server_player_count:
+            self.idle_shutdown_deadline = monotonic() + 60
+            return
+
+        try:
+            result = self.mqtt.publish("q3bot/server/stop", qos=1)
+        except Exception:
+            logger.exception("Could not request q3server shutdown")
+            self.idle_shutdown_deadline = monotonic() + 60
+            return
+        if result.rc != mqtt.MQTT_ERR_SUCCESS:
+            logger.error("Could not publish q3server stop request: %s", result.rc)
+            self.idle_shutdown_deadline = monotonic() + 60
+            return
+
+        channel = self.get_channel(int(self.cfg["channel"]))
+        if channel is not None:
+            await channel.send(
+                f"Q3 server has been empty for {self.idle_shutdown_minutes} minutes; "
+                "shutting it down."
+            )
+        self.idle_shutdown_deadline = None
 
     async def remove_bots(self):
         logging.info(">>> kick allbots")
@@ -264,7 +409,12 @@ class Q3Client(commands.Bot):
         async def status(ctx):
             """See who's playing and where"""
             logger.info(f"status requested: {ctx}")
-            await self.ensure_status(True)
+            if self.server_state != "running":
+                await ctx.channel.send("Q3 server is offline; use !newgame to start it.")
+                return
+            if not await self.ensure_status(True):
+                await ctx.channel.send("Q3 server is not responding to RCON yet.")
+                return
             await ctx.channel.send(
                 f"status: {len(self.clients)} players on {self.current_game['mapname']}"
             )
@@ -292,6 +442,8 @@ class Q3Client(commands.Bot):
                 immediate: Immediately change to first map in rotation (y/n)
                 randomize: Shuffle the maps in the rotation (y/n)
             """
+            if not await self.require_server(ctx):
+                return
             await self.set_map_rotation(rotations, immediate, randomize)
 
         @self.command(name="addbots", pass_context=True)
@@ -301,6 +453,8 @@ class Q3Client(commands.Bot):
             Args:
                 count: Number of bots
             """
+            if not await self.require_server(ctx):
+                return
             bots = await self.add_bots(count)
             pl_ = "Bots" if len(bots) != 1 else "Bot"
             await ctx.channel.send(f"{pl_} added: {', '.join(bots)}")
@@ -308,6 +462,8 @@ class Q3Client(commands.Bot):
         @self.command(name="killbots", pass_context=True)
         async def killbots(ctx):
             """Kill all bots"""
+            if not await self.require_server(ctx):
+                return
             await self.remove_bots()
             await ctx.channel.send("Removed all bots")
 
@@ -336,32 +492,49 @@ class Q3Client(commands.Bot):
                 await ctx.channel.send("newgame is disabled in config")
                 return
 
-            if self.newgame_last_used + NEWGAME_COOLDOWN > datetime.now():
-                await ctx.channel.send(
-                    f"need to wait {NEWGAME_COOLDOWN.total_seconds()} seconds between new games"
-                )
-                return
-            # start timer early
-            self.newgame_last_used = datetime.now()
+            async with self.newgame_lock:
+                if (
+                    self.newgame_last_used is not None
+                    and self.newgame_last_used + NEWGAME_COOLDOWN > datetime.now()
+                ):
+                    await ctx.channel.send(
+                        f"need to wait {NEWGAME_COOLDOWN.total_seconds()} seconds between new games"
+                    )
+                    return
 
-            found_map = False
-            await ctx.channel.send("Starting a new game!")
-            await self.remove_bots()
+                if self.server_state != "running":
+                    await ctx.channel.send("Starting the Q3 server...")
+                if not await self.ensure_server_ready():
+                    await ctx.channel.send(
+                        "Could not start Q3 server or connect to it over RCON. "
+                        "Check the server controller logs."
+                    )
+                    return
 
-            for mr in self.map_rotations:
-                if playmap in self.map_rotations[mr]:
-                    await ctx.channel.send(f"Heading to {playmap}")
-                    await self.set_map_rotation(mr, changemap=False, randomize=True)
-                    self.rcon.execute(f"map {playmap}")
-                    await self.ensure_status(True)
-                    found_map = True
+                self.newgame_last_used = datetime.now()
+                self.update_idle_shutdown(force_reset=True)
+                found_map = False
+                await ctx.channel.send("Starting a new game!")
+                await self.remove_bots()
 
-            if not found_map:  # fallback
-                await ctx.channel.send(f"Heading to a random map in _{self.current_rotation}_")
-                await self.set_map_rotation(self.current_rotation, changemap=True, randomize=True)
+                for mr in self.map_rotations:
+                    if playmap in self.map_rotations[mr]:
+                        await ctx.channel.send(f"Heading to {playmap}")
+                        await self.set_map_rotation(mr, changemap=False, randomize=True)
+                        self.rcon.execute(f"map {playmap}")
+                        await self.ensure_status(True)
+                        found_map = True
 
-            await self.ensure_status(True)
-            await ctx.channel.send(f"new game: {self.current_game['mapname']}")
+                if not found_map:  # fallback
+                    await ctx.channel.send(
+                        f"Heading to a random map in _{self.current_rotation}_"
+                    )
+                    await self.set_map_rotation(
+                        self.current_rotation, changemap=True, randomize=True
+                    )
+
+                await self.ensure_status(True)
+                await ctx.channel.send(f"new game: {self.current_game['mapname']}")
 
         # self.add_command(status)
         # self.add_command(maps)
@@ -382,6 +555,14 @@ class Q3Client(commands.Bot):
             logger.info("q3client", msg.topic + " " + str(msg.payload))
             return True
 
+        if len(tokens) == 2 and tokens[1] == "state":
+            state = msg.payload.decode("utf-8").strip()
+            if state in ("starting", "running", "stopping", "stopped", "error"):
+                self.handle_server_state(state)
+            else:
+                logger.warning("Ignoring unknown q3server state: %s", state)
+            return True
+
         if tokens[1] != "log":
             return True
 
@@ -400,6 +581,7 @@ class Q3Client(commands.Bot):
         if tokens[2] == "ShutdownGame":
             self.clients = dict()
             self.current_game = dict()
+            self.update_idle_shutdown()
             logger.info(f"Server restarting at {ts:%Y-%m-%d %H:%M}!")
         elif tokens[2] == "InitGame":
             if any(self.clients):  # Only if players are connected
@@ -412,6 +594,7 @@ class Q3Client(commands.Bot):
             self.game_status_change = True
 
             self.clients = dict()
+            self.update_idle_shutdown()
         elif tokens[2] == "Exit":
             if any(self.clients):  # Only if players are connected
                 self.msgs.append(
@@ -492,6 +675,7 @@ class Q3Client(commands.Bot):
                 serverstate = f"{clicount} players online" if clicount > 0 else "server empty"
                 self.autobots_change = True
                 self.msgs.append(f"{render_name(cli.get('n'))} joined the game, {serverstate}")
+            self.update_idle_shutdown()
 
         return True
 
@@ -548,23 +732,34 @@ class Q3Client(commands.Bot):
         channel = self.get_channel(int(self.cfg["channel"]))
 
         while not self.is_closed():
+            if self.game_status_change:
+                await self.change_presence(status=discord.Status.online, activity=self.game)
+                self.game_status_change = False
+
+            if self.server_state == "running":
+                if self.rcon is None or "mapname" not in self.current_game:
+                    await self.ensure_status()
+                await self.check_idle_shutdown()
+
             msg = None
             try:
                 msg = self.msgs.popleft()
             except IndexError:
-                await sleep(0.01)  # tiny sleep to avoid spamming CPU
+                pass
 
             if msg is not None:
                 await channel.send(msg)
-            else:
-                await self.ensure_status()
+            await sleep(0.25)
 
 
 def parse_config():
     cfg = dict()
     with open("secrets.ini", "rt") as f:
         for line in f.readlines():
-            k, v = line.strip().split("=")
+            line = line.strip()
+            if not line or line.startswith(";"):
+                continue
+            k, v = line.split("=", 1)
             cfg[k] = v
     return cfg
 

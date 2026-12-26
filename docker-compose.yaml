@@ -17,6 +17,8 @@ services:
     expose:
     - "6379"
   q3server:
+    profiles:
+    - on-demand
     build:
       context: .
       dockerfile: Dockerfile.quake3e
@@ -25,7 +27,7 @@ services:
     volumes:
     - /tank/container/q3/baseq3:/home/user/baseq3
     - /tank/container/q3/baseq3/server.cfg:/home/user/baseq3/q3config_server.cfg
-    restart: unless-stopped
+    restart: "no"
     command: '+map q3dm7'
     tty: true
     ports:
@@ -38,7 +40,6 @@ services:
     volumes:
     - /var/run/docker.sock:/var/run/docker.sock
     depends_on:
-    - "q3server"
     - "q3redis"
     - "q3mosquitto"
   q3discordbot:
@@ -49,7 +50,6 @@ services:
     volumes:
     - /tank/container/q3/baseq3:/tank/container/q3/baseq3
     depends_on:
-    - "q3server"
     - "q3redis"
     - "q3mosquitto"
 volumes:
